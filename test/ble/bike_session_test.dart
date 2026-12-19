@@ -29,6 +29,7 @@ void main() {
     bool streetLegalOnQuickRestart = false,
     int streetLegalStockMode = 0,
     Duration counterSampleTimeout = const Duration(seconds: 3),
+    Duration startupRevertWindow = const Duration(seconds: 3),
     DateTime Function()? clock,
     DebugLog debugLog = const NoopDebugLog(),
   }) {
@@ -47,6 +48,7 @@ void main() {
       streetLegalOnQuickRestart: streetLegalOnQuickRestart,
       streetLegalStockMode: streetLegalStockMode,
       counterSampleTimeout: counterSampleTimeout,
+      startupRevertWindow: startupRevertWindow,
       clock: clock,
       debugLog: debugLog,
     );
@@ -1983,6 +1985,425 @@ void main() {
     );
   });
 
+  group('startup revert', () {
+    late RecordingDebugLog log;
+    const window = Duration(milliseconds: 250);
+
+    List<int> packet({int mode = 4, int assist = 3, bool light = false}) => [
+      3,
+      0,
+      assist,
+      0,
+      if (light) 1 else 0,
+      mode,
+      0,
+      0,
+      0,
+      0,
+    ];
+
+    Future<void> settle() =>
+        Future<void>.delayed(const Duration(milliseconds: 20));
+
+    Future<void> startUp({
+      int bootWire = 4,
+      int target = 1,
+      BikeProtocolVersion protocol = BikeProtocolVersion.v1,
+    }) async {
+      log = RecordingDebugLog();
+      connection.readFrames.add(v1StateFrame(mode: bootWire, assist: 3));
+      session = createSession(
+        setOnConnect: BikeControlPatch(mode: target, assist: 3),
+        protocol: protocol,
+        readDiagnosticsOnConnect: false,
+        startupRevertWindow: window,
+        debugLog: log,
+      );
+      await session.connect();
+    }
+
+    int writeCount() => _configurationWrites(connection).length;
+
+    test('a revert to the pre-write mode gets one second write', () async {
+      await startUp();
+      expect(
+        log.has('config', 'revert check armed: before=4 target=1'),
+        isTrue,
+      );
+      expect(log.has('config', 'marker=not read'), isTrue);
+      final before = writeCount();
+
+      connection.emitNotification(packet());
+      await settle();
+
+      final writes = _configurationWrites(connection).sublist(before);
+      expect(writes, hasLength(1));
+      expect(writes.single.value[4], 1);
+      expect(writes.single.value[5], BikeGatt.sessionAppliedMarker);
+      expect(session.observed.value?.mode, 1);
+      expect(log.has('config', 'write wire 1 again (1/2)'), isTrue);
+      expect(session.state.value, isA<SessionReady>());
+    });
+
+    test(
+      'a revert packet keeps its new assist and the write carries it',
+      () async {
+        await startUp();
+        final before = writeCount();
+
+        connection.emitNotification(packet(assist: 1));
+        await settle();
+
+        final writes = _configurationWrites(connection).sublist(before);
+        expect(writes, hasLength(1));
+        expect(writes.single.value[3], 1);
+        expect(writes.single.value[4], 1);
+        expect(session.observed.value?.assist, 1);
+        expect(session.observed.value?.mode, 1);
+      },
+    );
+
+    test('packets while the second write is pending count once', () async {
+      await startUp();
+      final before = writeCount();
+      connection
+        ..configurationWriteGateAfterStarts =
+            connection.configurationWriteStarts
+        ..configurationWriteGate = Completer<void>();
+
+      connection.emitNotification(packet());
+      await settle();
+      connection.emitNotification(packet(assist: 2));
+      await settle();
+      expect(session.observed.value?.mode, 1);
+      expect(session.observed.value?.assist, 2);
+      connection.configurationWriteGate!.complete();
+      await settle();
+
+      expect(writeCount() - before, 1);
+      expect(log.has('config', '(1/2)'), isTrue);
+      expect(log.has('config', '(2/2)'), isFalse);
+      expect(session.observed.value?.mode, 1);
+    });
+
+    test('a pending write at the end of the window still runs', () async {
+      await startUp();
+      final before = writeCount();
+      connection
+        ..configurationWriteGateAfterStarts =
+            connection.configurationWriteStarts
+        ..configurationWriteGate = Completer<void>();
+
+      connection.emitNotification(packet());
+      await Future<void>.delayed(window + const Duration(milliseconds: 50));
+      expect(log.has('config', 'check ended: timeout'), isFalse);
+      connection.configurationWriteGate!.complete();
+      await settle();
+
+      expect(writeCount() - before, 1);
+      expect(log.has('config', 'check ended: timeout'), isTrue);
+    });
+
+    test('a revert after the window is published', () async {
+      await startUp();
+      final before = writeCount();
+      await Future<void>.delayed(window + const Duration(milliseconds: 50));
+
+      connection.emitNotification(packet());
+      await settle();
+
+      expect(writeCount(), before);
+      expect(session.observed.value?.mode, 4);
+      expect(log.has('config', 'check ended: timeout'), isTrue);
+    });
+
+    test('a revert to another mode gets no write', () async {
+      await startUp();
+      final before = writeCount();
+
+      connection.emitNotification(packet(mode: 7));
+      await settle();
+
+      expect(writeCount(), before);
+      expect(session.observed.value?.mode, 7);
+    });
+
+    test('an app assist write keeps the check', () async {
+      await startUp();
+      await session.setAssist(2);
+      final before = writeCount();
+
+      connection.emitNotification(packet(assist: 2));
+      await settle();
+
+      final writes = _configurationWrites(connection).sublist(before);
+      expect(writes, hasLength(1));
+      expect(writes.single.value[3], 2);
+      expect(writes.single.value[4], 1);
+    });
+
+    test('a second revert gets a second write, a third is accepted', () async {
+      await startUp();
+      final before = writeCount();
+
+      connection.emitNotification(packet());
+      await settle();
+      connection.emitNotification(packet());
+      await settle();
+      expect(writeCount() - before, 2);
+      expect(log.has('config', '(2/2)'), isTrue);
+      expect(session.observed.value?.mode, 1);
+
+      connection.emitNotification(packet());
+      await settle();
+
+      expect(writeCount() - before, 2);
+      expect(session.observed.value?.mode, 4);
+      expect(log.has('config', 'went back again'), isTrue);
+    });
+
+    test('a mode choice ends the check', () async {
+      await startUp();
+      await session.setMode(2);
+      final before = writeCount();
+
+      connection.emitNotification(packet());
+      await settle();
+
+      expect(writeCount(), before);
+      expect(log.has('config', 'check ended: mode write'), isTrue);
+    });
+
+    test('a queued mode choice drops the second write', () async {
+      await startUp();
+      connection
+        ..configurationWriteGateAfterStarts =
+            connection.configurationWriteStarts
+        ..configurationWriteGate = Completer<void>();
+      final before = writeCount();
+      final assist = session.setAssist(2);
+      await settle();
+
+      connection.emitNotification(packet(assist: 2));
+      await settle();
+      final choice = session.setMode(2);
+      connection.configurationWriteGate!.complete();
+      await assist;
+      await choice;
+      await settle();
+
+      final writes = _configurationWrites(connection).sublist(before);
+      expect(writes.last.value[4], 2);
+      expect(
+        writes.where((w) => w.value[4] == 1 && w.value[3] == 2),
+        hasLength(1),
+        reason: 'only the assist write carries the target mode',
+      );
+      expect(log.has('config', 'dropped: a mode write came first'), isTrue);
+      expect(session.observed.value?.mode, 2);
+    });
+
+    test('a bike assist change then the revert keeps the new assist', () async {
+      await startUp();
+      final before = writeCount();
+
+      connection.emitNotification(packet(mode: 1, assist: 2));
+      await settle();
+      expect(session.observed.value?.assist, 2);
+      connection.emitNotification(packet(assist: 2));
+      await settle();
+
+      final writes = _configurationWrites(connection).sublist(before);
+      expect(writes, hasLength(1));
+      expect(writes.single.value[3], 2);
+      expect(writes.single.value[4], 1);
+    });
+
+    test(
+      'a revert while the connect command runs is written after it',
+      () async {
+        log = RecordingDebugLog();
+        connection
+          ..operationDelay = const Duration(milliseconds: 15)
+          ..readFrames.add(v1StateFrame(mode: 4, assist: 3));
+        session = createSession(
+          setOnConnect: const BikeControlPatch(mode: 1, assist: 3),
+          readDiagnosticsOnConnect: false,
+          startupRevertWindow: window * 4,
+          debugLog: log,
+        );
+        final connecting = session.connect();
+        await _waitUntil(() => log.has('config', 'revert check armed'));
+        final before = writeCount();
+
+        connection.emitNotification(packet());
+        await connecting;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+
+        final writes = _configurationWrites(connection).sublist(before);
+        expect(writes, hasLength(1));
+        expect(writes.single.value[4], 1);
+        expect(log.has('config', '(1/2)'), isTrue);
+      },
+    );
+
+    test('startStreetLegalLock ends the check', () async {
+      await startUp();
+
+      await session.startStreetLegalLock();
+
+      expect(log.has('config', 'check ended: mode write'), isTrue);
+    });
+
+    test('a synchronize ends the check', () async {
+      await startUp();
+      connection.readFrames.add(v1StateFrame(mode: 1, assist: 3));
+
+      await session.synchronize();
+
+      expect(log.has('config', 'check ended: mode write'), isTrue);
+    });
+
+    test('a dispose ends the check without a timeout line', () async {
+      await startUp();
+
+      await session.dispose();
+      await Future<void>.delayed(window + const Duration(milliseconds: 50));
+
+      expect(log.has('config', 'check ended: dispose'), isTrue);
+      expect(log.has('config', 'check ended: timeout'), isFalse);
+    });
+
+    test('a link loss ends the check', () async {
+      await startUp();
+      final before = writeCount();
+
+      connection.emitState(BikeConnectionState.disconnected);
+      await settle();
+
+      expect(log.has('config', 'check ended: link loss'), isTrue);
+      expect(writeCount(), before);
+    });
+
+    test('a pause ends the check', () async {
+      await startUp();
+
+      await session.pauseForBackground();
+
+      expect(log.has('config', 'check ended: pause'), isTrue);
+    });
+
+    test('a manual disconnect ends the check', () async {
+      await startUp();
+
+      await session.disconnect();
+
+      expect(log.has('config', 'check ended: disconnect'), isTrue);
+    });
+
+    test('a failed second write publishes the pre-write mode', () async {
+      await startUp();
+      connection
+        ..writeError = const ShortBikeFrame(3)
+        ..emitNotification(packet());
+      await settle();
+
+      expect(log.has('config', 'second write failed'), isTrue);
+      expect(session.observed.value?.mode, 4);
+      expect(session.state.value, isA<SessionReady>());
+    });
+
+    test('a connection failure of the second write reconnects', () async {
+      await startUp();
+      connection
+        ..writeError = const BikeConnectionFailure('Write', 'lost')
+        ..emitNotification(packet());
+      await settle();
+
+      expect(log.has('config', 'second write failed'), isTrue);
+      expect(session.state.value, isNot(isA<SessionReady>()));
+    });
+
+    test('a target equal to the pre-write mode does not arm', () async {
+      await startUp(target: 4);
+
+      expect(log.has('config', 'revert check armed'), isFalse);
+    });
+
+    test('V2 does not arm', () async {
+      connection.readFrames.addAll([
+        [0, 0xd0, 2, 0, 1, 0, 0, 0, 0, 0],
+        [0, 0xd9, 0, 0, 0, 2, 0, 0, 0, 0],
+      ]);
+      log = RecordingDebugLog();
+      session = createSession(
+        setOnConnect: const BikeControlPatch(mode: 1),
+        protocol: BikeProtocolVersion.v2,
+        readDiagnosticsOnConnect: false,
+        debugLog: log,
+      );
+      await session.connect();
+
+      expect(log.has('config', 'revert check armed'), isFalse);
+    });
+
+    group('with the preference', () {
+      Future<void> connectWith(int marker, {int? counter = 1000}) async {
+        log = RecordingDebugLog();
+        connection
+          ..auxiliaryCounter = counter
+          ..readFrames.addAll([
+            v1StateFrame(mode: 4, assist: 3),
+            v1HistoryFrame(marker: marker, mode: 4),
+          ]);
+        session = createSession(
+          setOnConnect: const BikeControlPatch(mode: 1, assist: 3),
+          readDiagnosticsOnConnect: false,
+          streetLegalOnQuickRestart: true,
+          counterSampleTimeout: const Duration(milliseconds: 20),
+          startupRevertWindow: window,
+          debugLog: log,
+        );
+        await session.connect();
+      }
+
+      test('marker 0 arms', () async {
+        await connectWith(0);
+        expect(log.has('config', 'armed: before=4 target=1 marker=0'), isTrue);
+      });
+
+      test('marker 1 does not arm', () async {
+        await connectWith(BikeGatt.sessionAppliedMarker);
+        expect(log.has('config', 'revert check armed'), isFalse);
+      });
+
+      test('marker 2 does not arm', () async {
+        await connectWith(BikeGatt.sessionLockedMarker);
+        expect(log.has('config', 'revert check armed'), isFalse);
+      });
+
+      test('an unknown marker arms', () async {
+        log = RecordingDebugLog();
+        connection
+          ..auxiliaryCounter = 1000
+          ..readFrames.addAll([
+            v1StateFrame(mode: 4, assist: 3),
+            [0, 0xd1, 0],
+          ]);
+        session = createSession(
+          setOnConnect: const BikeControlPatch(mode: 1, assist: 3),
+          readDiagnosticsOnConnect: false,
+          streetLegalOnQuickRestart: true,
+          counterSampleTimeout: const Duration(milliseconds: 20),
+          startupRevertWindow: window,
+          debugLog: log,
+        );
+        await session.connect();
+        expect(log.has('config', 'marker=unknown'), isTrue);
+      });
+    });
+  });
+
   group('street-legal lock', () {
     late DateTime now;
 
@@ -1990,6 +2411,7 @@ void main() {
       int bootWire = 7,
       int marker = BikeGatt.sessionAppliedMarker,
       int? counter = 1000,
+      DebugLog debugLog = const NoopDebugLog(),
     }) async {
       now = DateTime(2026, 10, 3, 12);
       connection
@@ -2006,6 +2428,7 @@ void main() {
         streetLegalStockMode: 4,
         counterSampleTimeout: const Duration(milliseconds: 20),
         clock: () => now,
+        debugLog: debugLog,
       );
       await session.connect();
       // The counter sample of the first connection arrives.
@@ -2178,6 +2601,64 @@ void main() {
         everyElement(BikeGatt.sessionLockedMarker),
       );
     });
+
+    test('a lock state change drops the second write', () async {
+      final log = RecordingDebugLog();
+      await connectLocking(debugLog: log);
+      await reconnect(
+        offline: const Duration(seconds: 20),
+        marker: 0,
+        counter: 1008,
+      );
+      expect(session.streetLegalLocked.value, isTrue);
+      expect(
+        log.has('config', 'revert check armed: before=7 target=4'),
+        isTrue,
+      );
+      connection
+        ..configurationWriteGateAfterStarts =
+            connection.configurationWriteStarts
+        ..configurationWriteGate = Completer<void>();
+      final assist = session.setAssist(2);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      connection.emitNotification([3, 0, 2, 0, 0, 7, 0, 0, 0, 0]);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final before = _configurationWrites(connection).length;
+
+      session.updateStreetLegalOnQuickRestart(false, stockMode: 4);
+      connection.configurationWriteGate!.complete();
+      await assist;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(log.has('config', 'second write dropped: the lock state'), isTrue);
+      expect(log.has('config', 'check ended: lock'), isTrue);
+      expect(session.observed.value?.mode, 7);
+      expect(_configurationWrites(connection).length - before, 1);
+    });
+
+    test(
+      'a revert after the stock write is written again with marker 2',
+      () async {
+        await connectLocking();
+        await reconnect(
+          offline: const Duration(seconds: 20),
+          marker: 0,
+          counter: 1008,
+        );
+        expect(session.streetLegalLocked.value, isTrue);
+        final before = _configurationWrites(connection).length;
+
+        connection.emitNotification([3, 0, 3, 0, 0, 7, 0, 0, 0, 0]);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        final writes = _configurationWrites(connection).sublist(before);
+        expect(writes, hasLength(1));
+        expect(writes.single.value[4], 4);
+        expect(writes.single.value[5], BikeGatt.sessionLockedMarker);
+        expect(session.streetLegalLocked.value, isTrue);
+        expect(session.observed.value?.mode, 4);
+      },
+    );
 
     test(
       'a quick restart writes no mode when the bike reports the stock mode',

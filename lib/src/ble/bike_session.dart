@@ -148,9 +148,13 @@ final class BikeSession {
     this._streetLegalOnQuickRestart = false,
     this._streetLegalStockMode = 0,
     this._counterSampleTimeout = const Duration(seconds: 3),
+    Duration startupRevertWindow = const Duration(seconds: 3),
     DateTime Function()? clock,
     DebugLog debugLog = const NoopDebugLog(),
   }) : _protocolVersion = protocol,
+       // The public named parameter keeps the policy private.
+       // ignore: prefer_initializing_formals
+       _startupRevertWindow = startupRevertWindow,
        _clock = clock ?? DateTime.now,
        // The public named parameter keeps the log private.
        // ignore: prefer_initializing_formals
@@ -228,6 +232,9 @@ final class BikeSession {
   bool _streetLegalOnQuickRestart;
   int _streetLegalStockMode;
   final Duration _counterSampleTimeout;
+  final Duration _startupRevertWindow;
+  _StartupRevertCheck? _revertCheck;
+  var _revertTokens = 0;
   late final OffTimeMeter _offTimeMeter = OffTimeMeter(
     clock: _clock,
     log: (message) => _log('meter', message),
@@ -386,6 +393,7 @@ final class BikeSession {
 
   Future<void> synchronize() {
     _ensureNotDisposed();
+    _endRevertCheck('mode write');
     return _commands.add(() async {
       try {
         await _synchronizeNow();
@@ -532,6 +540,7 @@ final class BikeSession {
     }
     final generation = _generation;
     final epoch = _lockEpoch;
+    _endRevertCheck('mode write');
     _log('lock', 'start lock requested, epoch=$epoch');
     return _commands.add(() async {
       if (!_isCurrent(generation) || !_hasObservedConnection) {
@@ -647,7 +656,7 @@ final class BikeSession {
     _pollTimer?.cancel();
     _reconnectTimer?.cancel();
     _commands.dispose();
-    _invalidateConfigurationState();
+    _invalidateConfigurationState('dispose');
     try {
       await connection.disconnect();
     } on Object catch (error) {
@@ -1023,11 +1032,186 @@ final class BikeSession {
               '${_describeConfig(updated)}',
         );
       }
-      _publishObserved(updated);
+      _publishObserved(_holdBackRevert(current, updated));
     } on BikeProtocolFailure catch (error) {
       // Ignore malformed or unsupported telemetry; the next valid notification
       // remains authoritative.
       _log('config', 'telemetry ignored: $error');
+    }
+  }
+
+  /// Arms the startup revert check after the mode-setting write of a fresh
+  /// connection ("Startup revert").
+  void _armRevertCheck(int preWriteMode, int targetMode, DateTime writtenAt) {
+    if (_protocolVersion != BikeProtocolVersion.v1 ||
+        preWriteMode == targetMode) {
+      return;
+    }
+    final String markerText;
+    if (!_streetLegalOnQuickRestart) {
+      markerText = 'not read';
+    } else if (_lastSessionMarker == null) {
+      markerText = 'unknown';
+    } else if (_lastSessionMarker == 0) {
+      markerText = '0';
+    } else {
+      return;
+    }
+    _endRevertCheck('mode write');
+    final check = _StartupRevertCheck(
+      token: ++_revertTokens,
+      preWriteMode: preWriteMode,
+      targetMode: targetMode,
+      writtenAt: writtenAt,
+      locked: _streetLegalLocked.peek(),
+    );
+    check.timer = Timer(_startupRevertWindow, () {
+      if (!identical(_revertCheck, check)) {
+        return;
+      }
+      if (check.pending) {
+        check.windowOpen = false;
+      } else {
+        _endRevertCheck('timeout');
+      }
+    });
+    _revertCheck = check;
+    _log(
+      'config',
+      'startup revert check armed: before=$preWriteMode target=$targetMode '
+          'marker=$markerText',
+    );
+  }
+
+  void _endRevertCheck(String reason) {
+    final check = _revertCheck;
+    if (check == null) {
+      return;
+    }
+    check.timer?.cancel();
+    _revertCheck = null;
+    _log('config', 'startup revert check ended: $reason');
+  }
+
+  /// Returns the configuration to publish for a telemetry packet. A packet
+  /// that reports the pre-write mode while the check holds the target mode
+  /// keeps the target mode; the first one also enqueues the second write.
+  BikeConfiguration _holdBackRevert(
+    BikeConfiguration current,
+    BikeConfiguration updated,
+  ) {
+    final check = _revertCheck;
+    if (check == null ||
+        updated.mode != check.preWriteMode ||
+        current.mode != check.targetMode) {
+      return updated;
+    }
+    final held = updated.copyWith(mode: check.targetMode);
+    if (check.pending) {
+      return held;
+    }
+    final now = _clock();
+    final elapsed = now.difference(check.writtenAt).inMilliseconds;
+    if (check.secondWrites >= 2) {
+      final sinceSecond = now
+          .difference(check.lastSecondWriteAt ?? check.writtenAt)
+          .inMilliseconds;
+      _log(
+        'config',
+        'startup revert: the bike went back again ${sinceSecond}ms after '
+            'the second write -> accepted',
+      );
+      _endRevertCheck('accepted');
+      return updated;
+    }
+    check.secondWrites++;
+    check.pending = true;
+    _log(
+      'config',
+      'startup revert: the bike went back to wire ${updated.mode} '
+          '${elapsed}ms after the write -> write wire ${check.targetMode} '
+          'again (${check.secondWrites}/2)',
+    );
+    final generation = _generation;
+    unawaited(
+      _commands
+          .add(() => _runSecondWrite(check, generation))
+          .catchError((Object _) {}),
+    );
+    return held;
+  }
+
+  Future<void> _runSecondWrite(
+    _StartupRevertCheck check,
+    int generation,
+  ) async {
+    try {
+      if (!_isCurrent(generation) || !_hasObservedConnection) {
+        _log(
+          'config',
+          'startup revert: second write dropped: the link or generation '
+              'changed',
+        );
+        return;
+      }
+      if (!identical(_revertCheck, check)) {
+        _log(
+          'config',
+          'startup revert: second write dropped: a mode write came first',
+        );
+        return;
+      }
+      final current = _observed.peek();
+      if (current == null) {
+        return;
+      }
+      if (check.locked != _streetLegalLocked.peek()) {
+        _log(
+          'config',
+          'startup revert: second write dropped: the lock state changed',
+        );
+        _publishObserved(current.copyWith(mode: check.preWriteMode));
+        _endRevertCheck('lock');
+        return;
+      }
+      final target = current.copyWith(mode: check.targetMode);
+      _log(
+        'config',
+        'write ${_describeConfig(current)} -> ${_describeConfig(target)} '
+            'marker=$_writeMarker',
+      );
+      check.lastSecondWriteAt = _clock();
+      try {
+        await _protocol.writeConfiguration(target, marker: _writeMarker);
+      } on Object catch (error) {
+        final failure = _asFailure(error);
+        _log(
+          'config',
+          'startup revert: second write failed: ${_describeFailure(failure)}',
+        );
+        if (_isConnectionFailure(failure)) {
+          _scheduleReconnect(failure);
+        } else if (failure is! BikeSessionDisposedFailure &&
+            _isCurrent(generation) &&
+            _hasObservedConnection) {
+          final latest = _observed.peek();
+          if (latest != null) {
+            _publishObserved(latest.copyWith(mode: check.preWriteMode));
+          }
+        }
+        return;
+      }
+      if (!_isCurrent(generation) || !_hasObservedConnection) {
+        return;
+      }
+      final latest = _observed.peek() ?? target;
+      _publishObserved(latest.copyWith(mode: check.targetMode));
+      _log('config', 'write accepted');
+    } finally {
+      check.pending = false;
+      if (!check.windowOpen && identical(_revertCheck, check)) {
+        _endRevertCheck('timeout');
+      }
     }
   }
 
@@ -1288,6 +1472,7 @@ final class BikeSession {
         'first write ${_describeConfig(base)} marker=$_writeMarker '
             'locked=${_streetLegalLocked.peek()}',
       );
+      final firstWriteAt = _clock();
       await _protocol.writeConfiguration(base, marker: _writeMarker);
       if (!_isCurrent(generation) || !_hasObservedConnection) {
         _log('config', 'first write done, but the link or generation changed');
@@ -1295,6 +1480,7 @@ final class BikeSession {
       }
       if (base != observed) {
         _publishObserved(base);
+        _armRevertCheck(observed.mode, base.mode, firstWriteAt);
       }
     }
 
@@ -1324,12 +1510,16 @@ final class BikeSession {
       'set-on-connect write ${_describeConfig(target)} '
           'marker=$_writeMarker locked=${_streetLegalLocked.peek()}',
     );
+    final writtenAt = _clock();
     await _protocol.writeConfiguration(target, marker: _writeMarker);
     if (!_isCurrent(generation) || !_hasObservedConnection) {
       _log('config', 'set-on-connect write done, but the link changed');
       throw const BikeSessionDisposedFailure();
     }
     _publishObserved(target);
+    if (initialConnection && intent.mode != null) {
+      _armRevertCheck(observed.mode, target.mode, writtenAt);
+    }
     _markReady(target);
   }
 
@@ -1341,6 +1531,9 @@ final class BikeSession {
     final current = _pending.peek() ?? _observed.peek();
     if (current == null) {
       throw const BikeSessionNotReady();
+    }
+    if (controls.mode != null) {
+      _endRevertCheck('mode write');
     }
     _pendingControls = _pendingControls?.merge(controls) ?? controls;
     final target = _pendingControls!.applyTo(current);
@@ -1515,7 +1708,7 @@ final class BikeSession {
     );
     _pollTimer?.cancel();
     _reconnectTimer?.cancel();
-    _invalidateConfigurationState();
+    _invalidateConfigurationState(manuallyPaused ? 'disconnect' : 'pause');
     if (hadPendingConnect) {
       try {
         await connection.disconnect();
@@ -1538,7 +1731,7 @@ final class BikeSession {
     bool disconnectPeripheral = true,
   }) async {
     _hasObservedConnection = false;
-    _invalidateConfigurationState();
+    _invalidateConfigurationState('disconnect');
     await _disableNotifications(updatePeripheral: true);
     if (disconnectPeripheral) {
       try {
@@ -1879,7 +2072,8 @@ final class BikeSession {
         '${failure is BikeSessionFailure ? failure.message : failure}$detail';
   }
 
-  void _invalidateConfigurationState() {
+  void _invalidateConfigurationState([String reason = 'link loss']) {
+    _endRevertCheck(reason);
     _clearPendingConfiguration();
     _observed.value = null;
     _speedKmh.value = null;
@@ -1937,4 +2131,25 @@ final class _SerialCommandQueue {
   void dispose() {
     _disposed = true;
   }
+}
+
+final class _StartupRevertCheck {
+  new({
+    required this.token,
+    required this.preWriteMode,
+    required this.targetMode,
+    required this.writtenAt,
+    required this.locked,
+  });
+
+  final int token;
+  final int preWriteMode;
+  final int targetMode;
+  final DateTime writtenAt;
+  final bool locked;
+  Timer? timer;
+  DateTime? lastSecondWriteAt;
+  int secondWrites = 0;
+  bool pending = false;
+  bool windowOpen = true;
 }

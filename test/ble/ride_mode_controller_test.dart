@@ -133,6 +133,64 @@ void main() {
     },
   );
 
+  group('startup revert', () {
+    Future<void> revert() async {
+      connection.emitNotification([3, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+
+    test(
+      '25 km/h with throttle: heartbeat wire and observed wire agree',
+      () async {
+        await start(
+          chBike(
+            setOnConnect: const SetOnConnect(
+              mode: CustomModeRef(seededChModeId),
+            ),
+          ),
+          bootWire: 4,
+        );
+        final before = modeWrites().length;
+
+        await revert();
+        speed(10);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(modeWrites().sublist(before), [1]);
+        expect(session.observed.value?.mode, 1);
+        expect(controller.selection.value, const CustomRideMode(seededChMode));
+      },
+    );
+
+    test(
+      '35 km/h with throttle: the selection stays the custom mode',
+      () async {
+        const mode35 = CustomMode(
+          id: 'c35',
+          name: '35 km/h',
+          limitKmh: 35,
+          throttle: true,
+        );
+        await start(
+          chBike(
+            customModes: const [seededChMode, mode35],
+            setOnConnect: const SetOnConnect(mode: CustomModeRef('c35')),
+          ),
+          bootWire: 4,
+        );
+        final entry = session.observed.value?.mode;
+        final before = modeWrites().length;
+
+        await revert();
+
+        expect(modeWrites().sublist(before), [entry]);
+        expect(session.observed.value?.mode, entry);
+        expect(controller.selection.value, const CustomRideMode(mode35));
+        expect(controller.needsBackgroundHold.value, isTrue);
+      },
+    );
+  });
+
   late Future<void> connecting;
 
   Future<void> connectGated(SavedBike bike) async {
